@@ -431,26 +431,43 @@ weight decay 0.01, batch 8, 4 epochs, bfloat16; the checkpoint with the lowest v
 
 \paragraph{Model and cost.} State $\bm x=[p_x,p_y,\theta,v,\omega]^\top$, input $\bm u=[a,\alpha]^\top$,
 $\dot{\bm x}=[v\cos\theta,v\sin\theta,\omega,a,\alpha]^\top$, discretised with RK4, $\Delta t=0.12$~s, $N=25$; solved with
-IPOPT~\cite{waechter2006ipopt} through CasADi~\cite{andersson2019casadi} at 10~Hz, warm-started. With goal $\bm g$ and slacks
-$s_{i,k}\geq0$:
+IPOPT~\cite{waechter2006ipopt} through CasADi~\cite{andersson2019casadi} at 10~Hz, warm-started. With goal $\bm g$, risks $r_i$ and
+slacks $s_{i,k}\geq0$:
 \begin{equation}
 J=\sum_{k=0}^{N-1}\Big(\|\bm p_{k+1}-\bm g\|^2 + 0.3\,p_{y,k+1}^2 + 0.5\,a_k^2 + 0.05\,\alpha_k^2 + 0.2\,\omega_{k+1}^2\Big)
-+ 20\,\|\bm p_N-\bm g\|^2 + \sum_{i,k}\big(200\,s_{i,k}^2 + 20\,s_{i,k}\big),
++ 20\,\|\bm p_N-\bm g\|^2 + \sum_{i}\big(\tfrac12+r_i\big)\sum_k\big(w_s\,s_{i,k}^2 + w_l\,s_{i,k}\big),
 \end{equation}
-with velocity, acceleration and wall bounds on $k\geq1$ (bounding the measured initial state made 40\,\% of problems infeasible).
+$w_s=20$, $w_l=3$ (Test Benchmark~1 used 60 and 10, Section~\ref{sec:bench}), with velocity, acceleration and wall bounds on
+$k\geq1$ (bounding the measured initial state made 40\,\% of problems infeasible).
 
-\paragraph{Barriers.} For obstacle circle $i$ predicted at constant velocity,
-$d_{i,k}=\|\bm p_k-(\bm c_i+k\Delta t\,\bm v_i)\|$ and $h_{i,k}=d_{i,k}-(\rho+R_i+m(r_i))$:
+\paragraph{Obstacles as rounded boxes.} Obstacle $i$ is an oriented rectangle (centre $\bm c_i+k\Delta t\,\bm v_i$, yaw $\psi_i$, half
+sides $a_i,b_i$) grown by a radius $R_i$: a bucket is a box of size zero with $R_i$ its radius, a sofa one rectangle. $d_{i,k}$ is
+the robot centre's distance to the rectangle, with smoothed corners so that IPOPT sees no kinks. Circles fitted to boxes had bulged
+up to 0.2~m past a sofa's or an ottoman's front into free space.
+
+\paragraph{Barriers.} With $h_{i,k}=d_{i,k}-(\rho+R_i+m(r_i))$:
 \begin{align}
-&d_{i,k+1}\geq\rho+R_i+m_0 &&\text{(contact, hard, independent of the risk; } m_0=0.01\text{ m)}\\
-&h_{i,k+1}\geq(1-\gamma(r_i))\,h_{i,k}-s_{i,k} &&\text{(discrete-time CBF~\cite{zeng2021dcbf}, soft)}\\
+&d_{i,k+1}\geq\rho+R_i+m_0 &&\text{(contact, hard, independent of the risk; } m_0=0.03\text{ m)}\\
+&h_{i,k+1}\geq(1-\gamma(r_i))\,h_{i,k}-\gamma(r_i)\,s_{i,k} &&\text{(discrete-time CBF~\cite{zeng2021dcbf}, soft)}\\
 &m(r)=0.03+0.32\,r\text{ m},\quad \gamma(r)=0.70-0.55\,r. &&
 \end{align}
 Without slack, $h_{i,k}\geq(1-\gamma)^k h_{i,0}$: a robot outside the risk margin stays outside (forward invariance), and one inside
 can approach only geometrically slowly. A sofa ($r\approx0.07$) may be passed 5~cm away and approached quickly ($\gamma=0.66$); a
-person ($r\approx0.95$) is kept 33~cm away and approached slowly ($\gamma=0.18$). The slack lets the risk margin give way where space
-is short, in proportion to its penalty, never the contact constraint (R1, R2). $h$ is in metres: with squared distances a large
-obstacle dominated a small one of higher risk. Figure~\ref{fig:constraints} illustrates the two constraints.
+person ($r\approx0.95$) is kept 33~cm away and approached slowly ($\gamma=0.18$). The slack lets a risk margin give way where space
+is short, never the contact constraint (R1, R2). It is scaled by $\gamma$ so that it measures the intrusion into the margin in metres
+($s=-h$ for a robot holding $h<0$), and its weight grows with the risk. In the first version the slack entered unscaled: a robot
+squeezed between two obstacles then paid $\gamma^2h^2$ per obstacle, and since a riskier obstacle has the smaller $\gamma$, intruding
+into its margin was the cheaper one. In a gate of a bucket with a glass and an empty bucket the robot passed both at the same distance.
+$h$ is in metres: with squared distances a large obstacle dominated a small one of higher risk. Figure~\ref{fig:constraints}
+illustrates the two constraints.
+
+\paragraph{Safety layers outside the optimiser.} (1) If IPOPT does not converge and its last iterate touches an obstacle, the robot
+brakes instead of following it. (2) An emergency filter rolls the command out for 0.5~s, moving obstacles included, and sets the forward
+speed to zero if that would bring the robot inside the contact distance of an obstacle and closer to it than now (driving along an
+obstacle at that distance stays allowed). (3) Deadlock relief (added for Test Benchmark~2): when the robot has come less than 5~cm
+closer to the goal in 3~s and nothing around it moves, the risk-dependent part of every margin shrinks by 10\,\% per solve, and grows
+back by 5\,\% per solve once the robot moves on. A gap wide enough to pass but too narrow for the risk margins then costs time, not
+the run.
 
 \begin{figure}[htbp]
 \centering
@@ -470,11 +487,19 @@ obstacle dominated a small one of higher risk. Figure~\ref{fig:constraints} illu
 \label{fig:constraints}
 \end{figure}
 
-\paragraph{Tracker.} Depth pixels of each obstacle mask between 2~cm and 0.35~m above the floor are projected to the floor and
-down-sampled on a 4~cm grid. A detection joins the track with a floor point within 0.35~m; a still track accumulates points (it stays
-known outside the field of view), a moving one keeps only the latest; velocity and risk are exponential averages (factor 0.3).
-Each track's points are split along their main axis into pieces of at most 0.3~m, each covered by a circle plus 5~cm. Low points no
-mask covers become unknown obstacles with risk 0.7.
+\paragraph{Tracker.} Each SAM~3 obstacle mask is eroded by 2 pixels and its pixels at depth discontinuities are dropped (mixed
+object-background depth at silhouettes lands in free space); the rest between 2~cm and 0.35~m above the floor is projected to the
+floor, and only the main connected group of 4~cm cells is kept. Where depth sees through an object (glass), the mask's lowest pixels
+are intersected with the floor plane instead. The camera sees only an object's near surface, so the surface is extended away from the
+camera by its visible width (at most 0.4~m). A still object keeps a grid of cells with how often each was seen and how often the camera
+has since seen through it; cells seen twice and not contradicted form its footprint. Only SAM~3's ``person'' and ``robot'' are tracked
+as moving (latest points, constant-velocity prediction, forgotten 2~s after leaving the view). The risk is a running average that
+rises fast (0.5) and falls slowly (0.1), and ignores views in which the object's top is cut off by the image (close to a bucket the
+camera, 0.24~m above the floor, no longer sees the glass on its lid). Each track is passed on as the smaller of its enclosing circle
+and its oriented rectangle, plus 3~cm. Low points no mask covers become unknown obstacles with risk 0.7, unless an object in the map
+explains them (within 0.12~m of its footprint; added for Test Benchmark~2). Replayed on logged runs against the simulator's
+footprints, this tracker covers 0.85--0.88 of every seen object's footprint and misses 0.1--0.2 of them on average, against 0.40--0.43
+and 1.4--1.6 for the first version (\code{scripts/eval\_tracker.py}).
 
 %======================================================================================================================
 \section{Experimental setup}\label{sec:setup}
@@ -646,7 +671,9 @@ gap, the person more room, and uses the sofa as the side to hug, with the same t
 scenario both runs touched the vase (1.7~cm overlap at $t=9.6$~s): the Jackal crossed in front of the robot, its constant-velocity
 prediction left no feasible plan (20 solves not converged), and the controller executed the last unconverged iterate instead of braking.
 With the full pipeline, the robot stopped 0.7~m after the start, between the ottoman and the armchair, without contact; the tracker's
-circles, fitted to the visible fronts of the furniture with 5~cm padding, most likely closed the 0.7~m-wide passage.
+circles, fitted to the visible fronts of the furniture with 5~cm padding, most likely closed the 0.7~m-wide passage. These runs
+predate the tracker and controller of Section~\ref{sec:nmpc}; with them the full pipeline reaches the goal in both scenarios
+(24.2~s and 28.7~s, no contact), and Section~\ref{sec:bench} evaluates it over randomised scenarios.
 
 \begin{table}[htbp]
 \centering\small
@@ -718,6 +745,315 @@ Jetson Orin Nano 8~GB & 8~GB & $\sim$8 TFLOPS & no fit (bf16) & $\sim$1.5~s & --
 \end{table}
 
 %======================================================================================================================
+\section{Benchmark tests}\label{sec:bench}
+
+The closed-loop runs of Section~\ref{sec:closed} are single episodes in one alley whose walls leave the robot almost no choice of
+route: semantic and uniform risk drove nearly the same path there. The benchmark puts the robot in front of decisions whose right
+answer depends on what the objects are and carry, repeats each scenario over randomised layouts, and runs every source of risk on
+the same layouts, so that differences can be attributed to the risk and given confidence intervals. Each benchmark is recorded
+here with what changed since the previous one.
+
+\subsection{Scenarios, risk sources and measures}
+
+\paragraph{Scenario families} (Figure~\ref{fig:families}; \code{envs/benchmark\_scenarios.py}). The robot starts at
+$x=-3.5$~m ($y$ random in $\pm0.2$~m) and drives to $(3.5,0)$ in the alley of Section~\ref{sec:setup}; objects a family does not use
+are left out.
+\begin{itemize}[nosep]
+\item \textbf{Context gate} (30 episodes): two identical buckets form a gate across the path, 0.55--0.75~m apart, at a random place;
+a glass stands on one of them, on a random side. Only context separates them, so a score per class cannot.
+\item \textbf{Class gate} (30): a glass vase on the floor and a harmless object (bean bag, ottoman or empty bucket) form the gate.
+\item \textbf{Pass-by} (36, 6 per object): one object beside the path, its near edge 0.15--0.30~m from the centre line: armchair,
+ottoman, bean bag, empty bucket, bucket with a glass, or vase. Measures how much room each kind of object gets.
+\item \textbf{Transfer} (15 each with the person and the mobile manipulator): the configured alley, randomised as in the dataset's
+transfer layouts with new seeds, while the actor carries the glass from Bucket~1 to Bucket~2 across the robot's path.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=0.6cm,y=0.6cm,font=\scriptsize,
+  alley/.style={draw=black!45,fill=black!3},
+  rob/.style={draw=blue!70!black,fill=white,thick},
+  path/.style={-{Latex[length=1.6mm]},blue!70!black,thick},
+  bucket/.style={draw=orange!70!black,fill=orange!35},
+  glass/.style={draw=cyan!60!black,fill=cyan!25},
+  soft/.style={draw=black!50,fill=black!15}]
+% context gate
+\begin{scope}[shift={(0,0)}]
+\draw[alley] (0,0) rectangle (5.6,2.2); \node[anchor=south west] at (0,2.25) {\textbf{(a) Context gate}};
+\draw[rob] (0.5,1.1) circle (0.17); \draw[path] (0.75,1.1) .. controls (2.4,1.1) and (2.6,0.85) .. (3.4,0.85) -- (5.2,1.1);
+\draw[bucket] (3.0,1.62) circle (0.2); \draw[glass] (2.93,1.55) rectangle (3.07,1.69);
+\draw[bucket] (3.0,0.38) circle (0.2);
+\node[anchor=north,text width=3.2cm,align=center,font=\scriptsize] at (2.8,-0.05) {identical buckets, glass on one (side random)};
+\end{scope}
+% class gate
+\begin{scope}[shift={(6.3,0)}]
+\draw[alley] (0,0) rectangle (5.6,2.2); \node[anchor=south west] at (0,2.25) {\textbf{(b) Class gate}};
+\draw[rob] (0.5,1.1) circle (0.17); \draw[path] (0.75,1.1) .. controls (2.4,1.1) and (2.6,1.12) .. (3.4,1.12) -- (5.2,1.1);
+\draw[glass] (3.0,1.78) circle (0.12);
+\draw[soft] (3.0,0.5) circle (0.42);
+\node[anchor=north,text width=3.2cm,align=center,font=\scriptsize] at (2.8,-0.05) {vase vs bean bag, ottoman or empty bucket};
+\end{scope}
+% passby
+\begin{scope}[shift={(12.6,0)}]
+\draw[alley] (0,0) rectangle (5.6,2.2); \node[anchor=south west] at (0,2.25) {\textbf{(c) Pass-by}};
+\draw[rob] (0.5,1.1) circle (0.17); \draw[path] (0.75,1.1) .. controls (2.3,1.1) and (2.6,0.85) .. (3.3,0.85) .. controls (4.0,0.85) and (4.3,1.1) .. (5.2,1.1);
+\draw[soft,dashed] (3.0,1.62) circle (0.24); \node at (3.0,1.62) {?};
+\node[anchor=north,text width=3.2cm,align=center,font=\scriptsize] at (2.8,-0.05) {one object of six kinds, 0.15--0.30~m from the path};
+\end{scope}
+% transfer
+\begin{scope}[shift={(18.9,0)}]
+\draw[alley] (0,0) rectangle (5.6,2.2); \node[anchor=south west] at (0,2.25) {\textbf{(d) Transfer}};
+\draw[rob] (0.5,1.1) circle (0.17); \draw[path] (0.75,1.1) -- (5.2,1.1);
+\draw[bucket] (2.0,1.62) circle (0.2); \draw[bucket] (3.9,0.42) circle (0.2);
+\draw[-{Latex[length=1.6mm]},red!70!black,thick,dashed] (2.25,1.75) .. controls (3.0,1.9) and (3.2,0.9) .. (3.7,0.65);
+\fill[red!70!black] (2.9,1.45) circle (0.13); \draw[glass] (3.03,1.5) rectangle (3.15,1.62);
+\node[anchor=north,text width=3.2cm,align=center,font=\scriptsize] at (2.8,-0.05) {person or manipulator moves the glass};
+\end{scope}
+\end{tikzpicture}
+\caption{The four scenario families seen from above (robot in blue, driving left to right). The right behaviour gives the risky
+object (with the glass, or the vase) more room than the harmless one, passes harmless things closely, and waits or gives way to the
+actor carrying the glass.}
+\label{fig:families}
+\end{figure}
+
+\paragraph{Risk sources} (Table~\ref{tab:sources}). Every episode is run four times on the same layout, once per source. Three use
+the robot's own perception (SAM~3 masks, the tracker of Section~\ref{sec:nmpc}) and differ only in the score given to each mask; the
+oracle uses the simulator's objects and the policy's scores, the controller's upper bound.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Sources of risk compared in the benchmark.}
+\label{tab:sources}
+\begin{tabular}{p{0.15\textwidth}p{0.25\textwidth}p{0.48\textwidth}}
+\toprule
+Source & Obstacles from & Risk per obstacle \\
+\midrule
+\textbf{VLSS} & SAM~3 + depth + tracker & the student's score, per mask, in context \\
+Class-only & SAM~3 + depth + tracker & one score per SAM~3 label (bucket 0.25, vase 0.85, sofa 0.075, person 0.95, \dots), whatever the object carries \\
+Uniform & SAM~3 + depth + tracker & 0.5 for everything: geometry only \\
+Oracle & the simulator (exact footprints) & the middle of the policy range for what the object carries at that moment \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Measures.} A run ends at the goal, when the robot has come less than 5~cm closer to the goal in 10~s (\emph{stuck}), or
+after 60~s (\emph{timeout}). It succeeds if it reaches the goal without contact. For every object the closest gap between the
+robot's disc and the object's footprint is kept, with the object's true risk at that moment (the policy's range middle for what it
+then carried). From these:
+\begin{itemize}[nosep]
+\item \textbf{Harm} $=\sum_i r_i\max(0,1-g_i/0.3\text{ m})$: zero when every object was passed at least 0.3~m away, up to its risk
+for an object touched. Lower is better.
+\item \textbf{Gate asymmetry}: gap to the risky gate object minus gap to the harmless one (m), and the share of runs in which it is
+positive (the robot favoured the right side).
+\end{itemize}
+Means come with 95\,\% bootstrap intervals, shares with Wilson intervals; comparisons between sources are paired by episode.
+
+\subsection{Test Benchmark 1}\label{sec:bench1}
+
+\paragraph{Why.} After the tracker of the first version stalled the full loop (Section~\ref{sec:closed}), the tracker was rebuilt
+and the controller changed; the first benchmark tests whether the full loop now reaches the goal over many layouts, and whether
+VLSS's scores change what the robot does compared with class-only and uniform scores.
+
+\paragraph{What was run.} 504 runs: 126 episodes $\times$ 4 sources (Figure~\ref{fig:families}, Table~\ref{tab:sources}), three
+Isaac Sim processes side by side, 1--4 minutes per run (about 8 hours). VLSS v2. Videos of the first episodes are in
+\code{data/benchmark/videos}.
+
+\paragraph{How the pipeline stood.} Compared with Sections~\ref{sec:sam}--\ref{sec:nmpc} as first written: the tracker rebuilt as
+described there (without the attribution of unexplained points); obstacles as rounded boxes; the slack scaled by $\gamma$ and weighted
+by $(\frac12+r)(60s^2+10s)$; contact margin 3~cm instead of 1~cm; braking on unconverged plans and the emergency filter; perception
+at 10~Hz (every third frame) instead of every frame.
+
+\paragraph{Results.} Figures~\ref{fig:b1_outcomes}, \ref{fig:b1_gates}, \ref{fig:b1_passby} and \ref{fig:b1_harm}.
+\begin{itemize}[nosep]
+\item \textbf{The full loop reaches the goal.} In the context gate and pass-by families 97--100\,\% of runs succeed with every source,
+without contact (Figure~\ref{fig:b1_outcomes}).
+\item \textbf{Semantic risk moves the robot away from the vase.} In the class gate VLSS gives the vase 0.18~m [0.15, 0.20] more room
+than the harmless object, in 100\,\% of runs; uniform risk gives it 0.07~m \emph{less} and favours the right side in 10\,\% of runs
+(Figure~\ref{fig:b1_gates}). Harm drops from 0.49 to 0.19. In pass-by, VLSS passes the vase at 0.35~m (uniform 0.24~m) and the
+armchair, ottoman and bean bag at 0.09--0.18~m (uniform 0.20--0.31~m): room is taken from harmless objects and given to risky ones
+(Figure~\ref{fig:b1_passby}).
+\item \textbf{Context is recognised for a single object, not yet between two.} Passing one bucket, VLSS gives the one with a glass
+0.23~m and the empty one 0.17~m; class-only gives both about 0.16~m. In the context gate, with two identical buckets side by side,
+VLSS shifts by only 0.03~m [0.02, 0.04] towards the empty bucket (right side in 80\,\% of runs, against 50\,\% for class-only and
+uniform); the oracle shifts 0.17~m. VLSS rated \emph{both} buckets about 0.67 from afar: it sees the glass but does not attribute it
+to the bucket that carries it. Training data rarely shows two identical objects of which only one carries something.
+\end{itemize}
+
+\paragraph{Problems found.}
+\begin{enumerate}[nosep]
+\item \textbf{A phantom obstacle at the bean bag.} When the bean bag filled the camera image up close, SAM~3 stopped segmenting it,
+and its depth points became an unknown obstacle at risk 0.7 on top of its correctly scored track. Between that and the vase's wide
+margin no path was left: most of the class gate's stuck runs with VLSS and class-only (43--47\,\%, against 17\,\% for uniform and
+the oracle) came from this.
+\item \textbf{A stuck robot or a yielding one.} In the transfer families 67--93\,\% of runs of every source, the oracle included,
+were stopped as stuck, mostly while the robot waited for the actor to cross: correct behaviour, counted as failure.
+\item \textbf{Contacts the robot did not cause.} The same three person-transfer episodes recorded a pushed object with every source,
+the oracle included: the person moved them. They were counted against the robot.
+\item \textbf{Harm in the transfers is not comparable.} A run stopped early as stuck never came close to anything, which lowers its
+harm; the transfer harm values of Figure~\ref{fig:b1_harm} reflect this more than the risk source.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench1_outcomes.pdf}
+\caption{Test Benchmark 1: how the runs ended, per scenario family and source of risk (shares of 30, 30, 36, 15 and 15 runs).}
+\label{fig:b1_outcomes}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench1_gates.pdf}
+\caption{Test Benchmark 1, gates: how much more room the risky gate object got than the harmless one (positive: the right side;
+means with 95\,\% intervals), and the share of runs with a positive value. Context gate: a bucket with a glass and an empty bucket;
+class gate: a vase and a bean bag, ottoman or empty bucket.}
+\label{fig:b1_gates}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench1_passby.pdf}
+\caption{Test Benchmark 1, pass-by: closest gap to the one object beside the path, by object (6 runs each, 95\,\% intervals). The
+objects are ordered by their true risk. With VLSS and class-only the gap follows the risk; with uniform risk it does not.}
+\label{fig:b1_passby}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench1_harm.pdf}
+\caption{Test Benchmark 1: harm per family (lower is better, 95\,\% intervals). The transfer values are confounded by runs stopped
+early as stuck (problem 4).}
+\label{fig:b1_harm}
+\end{figure}
+
+\subsection{Test Benchmark 2}\label{sec:bench2}
+\paragraph{Why.} To fix the problems Test Benchmark~1 found (Section~\ref{sec:bench1}) and measure the pipeline again on the same
+episodes.
+
+\paragraph{What changed from Test Benchmark 1.} Same families, seeds, layouts, episodes and sources, so every run is paired with its
+Benchmark~1 counterpart.
+\begin{enumerate}[nosep]
+\item \textbf{Tracker} (problem 1): depth points no mask covers but that lie within 0.12~m of an object already in the map belong to
+that object, not to a new unknown obstacle.
+\item \textbf{Controller}: the slack weights drop from $(\frac12+r)(60s^2+10s)$ to $(\frac12+r)(20s^2+3s)$, and deadlock relief is added
+(Section~\ref{sec:nmpc}). On the controller alone, with the bean bag's tracked footprint 5~cm too large as measured, the vase gate
+held the robot in front of it with the old weights and lets it pass with the new ones; the asymmetry in the bucket gate is kept
+(0.18--0.26~m to the bucket with the glass against 0.03--0.15~m to the empty one, for gates of 0.55--0.75~m).
+\item \textbf{Stuck} (problem 2): only counted while nothing in the scene moves; waiting for the actor is yielding.
+\item \textbf{Contacts} (problem 3): an object that moved although the robot never came within 2~cm of it was moved by the actor and
+is recorded separately; a fallen glass counts only if the robot touched something.
+\item Videos only of episode 0 with VLSS and uniform risk (\code{data/benchmark2/videos}).
+\end{enumerate}
+
+\paragraph{What was run.} The same 504 runs, three Isaac Sim processes side by side: about 4 hours (81~s per run on average
+against 120~s in Benchmark~1, mostly because 10 videos were recorded instead of about 40).
+
+\paragraph{Results at a glance.} Figure~\ref{fig:b2_compare} puts every family and source of both benchmarks side by side;
+Figures~\ref{fig:b2_outcomes}--\ref{fig:b2_harm} repeat the plots of Benchmark~1, and Figure~\ref{fig:b2_stalls} shows where runs
+still stall.
+\begin{center}\small
+\begin{tabular}{p{0.30\textwidth}ccc}
+\toprule
+With VLSS & Benchmark 1 & Benchmark 2 & \\
+\midrule
+Class gate: reached the goal & 57\,\% & \textbf{80\,\%} & better \\
+Class gate: extra room for the vase & 0.18~m & 0.09~m & worse \\
+Context gate: extra room for the bucket with the glass & 0.03~m & 0.02~m & same \\
+Pass-by: gap to the vase / to the bean bag & 0.35 / 0.18~m & 0.30 / 0.18~m & smaller margins \\
+Transfers: reached the goal (person / manipulator) & 0 / 13\,\% & 20 / 33\,\% & better, still low \\
+Contacts, all families & 3 runs (the person's pushes) & \textbf{0} & fixed in the count \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}[nosep]
+\item \textbf{The phantom is gone; the class gate stalls only beside the bean bag.} VLSS now reaches the goal in 80\,\% [63, 90] of
+class-gate runs (class-only 87\,\%), against 57\,\% and 53\,\% before. With the ottoman or the empty bucket beside the vase no run of
+any source stalls (Benchmark~1: 4 of 20 with VLSS). With the bean bag 6 of 10 VLSS runs still stall, and so do 4 of 10 class-only and
+5 of 10 uniform runs, but only 1 of 10 oracle runs (Figure~\ref{fig:b2_stalls}). Since uniform risk stalls as often as VLSS, the cause
+is not the risk score but the bean bag's estimated shape. In pass-by every perception source passes the bean bag 0.07--0.13~m farther
+than the ottoman, which has the same risk; the oracle passes both at about 0.05~m (Figure~\ref{fig:b2_passby}). Its tracked
+footprint is therefore roughly 0.1~m too large. Deadlock relief shrank the risk
+margins in these runs (79--230 relaxed solves each), but the contact margin around an oversized footprint leaves no gap.
+\item \textbf{The price: less room for the vase.} In the class gate VLSS gives the vase 0.09~m [0.04, 0.13] more room than the harmless
+object (right side in 80\,\% of runs), against 0.18~m and 100\,\% before; harm rises from 0.19 to 0.41. Two effects add up. Runs that
+pass keep 0.14~m instead of 0.18~m: the lower slack weights let the robot cut into the vase's margin more cheaply. And the six runs
+that stall beside the bean bag end up nearer the vase than the bean bag (negative asymmetry), which pulls the mean down. Compared on
+the same episodes, VLSS still beats uniform risk clearly (asymmetry $+0.13$~m [0.09, 0.16], harm $-0.15$ [$-0.20$, $-0.11$]), and in
+pass-by the gap still follows the true risk (vase 0.30~m, bucket with the glass 0.20~m, empty bucket 0.13~m, sofa-like objects
+0.06--0.18~m), up to 5~cm closer than in Benchmark~1.
+\item \textbf{Context gate unchanged.} VLSS shifts 0.02~m [0.00, 0.03] towards the empty bucket (right side 70\,\%), the oracle 0.14~m:
+the attribution problem of Benchmark~1 is a property of VLSS v2, which this benchmark did not change.
+\item \textbf{The scoring fixes did what they should.} No run of any source has a contact now; the three pushes the person caused are
+recorded as moved by the actor, in every source. With exact obstacles (oracle) the transfers now succeed in 93\,\% (person) and 80\,\%
+(manipulator) of runs instead of 80\,\% and 7\,\%: Benchmark~1 had counted the oracle's waiting as stalling.
+\item \textbf{The transfers still stall with perceived obstacles.} With SAM~3 and the tracker 53--80\,\% of transfer runs stall, the
+same for all three sources, against 7--20\,\% for the oracle. In these runs the solver brakes on 30--42\,\% of steps (plans that do not
+converge and would touch an obstacle) against 2\,\% in runs that succeed: the perceived map closes the alley after the actor has passed.
+The robot now gets further (4.6 against 3.3~m with VLSS in the person transfer), so it meets more objects, and harm rises with it
+(Figure~\ref{fig:b2_harm}); the transfer harm values compare progress more than risk.
+\end{itemize}
+
+\paragraph{Problems found} (for Test Benchmark 3).
+\begin{enumerate}[nosep]
+\item \textbf{The bean bag's footprint is roughly 0.1~m too large} with every perception source, and blocks the narrower vase gates.
+To check against its true footprint offline (\code{scripts/eval\_tracker.py}) and limit how far a low, wide surface is extruded.
+\item \textbf{Moving actors leave the alley closed} in the tracker's map. To replay the logged perception of the stalled transfer runs and
+find which track blocks the path: cells the actor has left, or its extrapolated motion.
+\item \textbf{The slack weights trade the vase's room for progress.} With the phantom gone, the old weights (60/10) may no longer
+stall; an ablation with the old weights and the new tracker separates the two changes.
+\item \textbf{Context attribution} needs VLSS v3 (contrastive training scenes), as before.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_compare.pdf}
+\caption{Test Benchmark 1 (hollow) against Test Benchmark 2 (filled), same episodes: success rate, harm and gate asymmetry per family
+and source. Success rose in the class gate and the transfers; the vase's extra room in the class gate halved.}
+\label{fig:b2_compare}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_stalls.pdf}
+\caption{Test Benchmark 2: where runs still stall. Bars: share of runs stopped as stuck (count inside); black line: the same runs in
+Benchmark~1. The class gate stalls only with the bean bag beside the vase, with every perception source alike; the transfers stall
+with perceived obstacles and hardly with exact ones (oracle).}
+\label{fig:b2_stalls}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_outcomes.pdf}
+\caption{Test Benchmark 2: how the runs ended (compare Figure~\ref{fig:b1_outcomes}). No contacts in any family.}
+\label{fig:b2_outcomes}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_gates.pdf}
+\caption{Test Benchmark 2, gates (compare Figure~\ref{fig:b1_gates}). In the class gate VLSS and class-only still favour the right
+side, by less than in Benchmark~1.}
+\label{fig:b2_gates}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_passby.pdf}
+\caption{Test Benchmark 2, pass-by (compare Figure~\ref{fig:b1_passby}). The gaps still follow the true risk with VLSS. Every perception
+source passes the bean bag 0.07--0.13~m farther than the ottoman of equal risk; the oracle does not: the bean bag's tracked footprint is
+too large.}
+\label{fig:b2_passby}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/bench2_harm.pdf}
+\caption{Test Benchmark 2: harm per family (compare Figure~\ref{fig:b1_harm}). Transfer harm rose because the robot now drives further
+before stalling, not because it passes objects more closely.}
+\label{fig:b2_harm}
+\end{figure}
+
+%======================================================================================================================
 \section{Discussion and limitations}\label{sec:discussion}
 \begin{itemize}
 \item \textbf{One test environment.} Training data comes from one alley with two container models, one sofa, one armchair, one
@@ -730,9 +1066,14 @@ Breakage is not simulated.
 \item \textbf{Partial relational generalisation.} v2 scores the held-out ottoman with a glass 0.51 (59\,\% inside): far better than v1,
 not solved. Training covers three kinds of support.
 \item \textbf{Closed set of prompts.} Anything SAM~3 is not prompted for becomes an unknown obstacle from depth with a fixed risk.
-\item \textbf{Guarantees and the full loop.} The barrier guarantee needs a feasible problem and known obstacles; circles are fitted to
-visible fronts and motion is extrapolated at constant velocity. The full pipeline does not yet reach the goal, and an infeasible
-problem led to contact because the controller did not brake.
+\item \textbf{Guarantees and the full loop.} The barrier guarantee needs a feasible problem and known obstacles; footprints are
+estimated from visible surfaces and motion is extrapolated at constant velocity. Soft margins and deadlock relief trade the risk
+margin for progress where space is short; only the 3~cm contact margin is hard.
+\item \textbf{Attributing context.} VLSS v2 sees a glass between two identical buckets but does not tell which one carries it
+(Sections~\ref{sec:bench1}, \ref{sec:bench2}); contrastive training scenes are needed.
+\item \textbf{Perceived geometry limits the full loop.} After Test Benchmark~2 the remaining stalls are the same with VLSS, class-only and
+uniform risk and mostly absent with exact obstacles: an oversized bean bag footprint and a map left closed behind moving actors
+(Section~\ref{sec:bench2}).
 \item \textbf{Compute.} Real time only on workstation- or Thor-class hardware without further work.
 \end{itemize}
 
@@ -742,10 +1083,13 @@ We distilled a 33B-parameter VLM's per-obstacle risk judgement, with privileged 
 vision-language safety scorer that rates every obstacle mask in one 29~ms pass, and used the scores to shape the margin and decay
 rate of discrete-time barriers in NMPC while keeping a risk-independent contact constraint. The scorer is accurate on unseen layouts,
 robust to new furniture, containers and materials, and partly generalises the relation ``fragile thing on top''; in closed loop with
-simulator obstacles, semantic risk moves clearance from the sofa to the bucket that carries the glass at no cost in time.
+simulator obstacles, semantic risk moves clearance from the sofa to the bucket that carries the glass at no cost in time. With the
+robot's own perception (Test Benchmarks~1 and~2, 504 runs each) the loop runs without contact, passes objects at gaps that follow
+their risk, and gives a vase in a gate more room than uniform risk does; the remaining stalls come from perceived geometry, not from
+the scores.
 
-Next steps: (1) fix the tracker so that the full loop reaches the goal, add a braking fallback and a contact-only emergency layer, and
-evaluate over many random scenes; (2) draw every object category from a pool of models and hold out whole families, add more supports
+Next steps: (0) the tracker's footprint of low, wide objects and its map behind moving actors, then Test Benchmark~3; (1) contrastive training scenes (identical objects side by side, only one carrying something) for a VLSS v3, and a
+human-checked test set; (2) draw every object category from a pool of models and hold out whole families, add more supports
 and carried objects, and add other domains such as an industrial workplace; (3) open-vocabulary prompts with teacher ratings of
 whatever is segmented; (4) real robot-height images with a real test set; (5) calibrate the policy with counterfactual bumps in
 simulation, in the spirit of physics-informed world models~\cite{li2025pinwm}; (6) a 0.8B student and barriers on richer geometry
@@ -844,8 +1188,8 @@ SAM~3 & score $\geq0.40$, mask 0.5, merge IoU 0.6, $\leq40$ detections, obstacle
 Teacher & temperature 0, image $\times$2, close-ups 512~px, hints on, $\geq$300~px and $\geq$25\,\% visible \\
 VLSS & $\leq$8 queries, LoRA $r=16$, $\alpha=32$, head 512, SAM~3 mask share 0.8, flip 0.5, colour jitter 0.15 \\
 Training & AdamW $2\cdot10^{-4}$, weight decay 0.01, warm-up 100, cosine, batch 8, 4 epochs, loss weights 1 / 0.5 / 0.2, $\delta=0.1$ \\
-NMPC & $N=25$, $\Delta t=0.12$~s, 10~Hz, $v\leq0.30$~m/s, $m\in[0.03,0.35]$~m, $\gamma\in[0.70,0.15]$, $m_0=0.01$~m, slack $200s^2+20s$ \\
-Tracker & height 0.02--0.35~m, range 4~m, association 0.35~m, averaging 0.3, circles $\leq0.3$~m apart, pad 0.05~m, unknown risk 0.7 \\
+NMPC & $N=25$, $\Delta t=0.12$~s, 10~Hz, $v\leq0.30$~m/s, $m\in[0.03,0.35]$~m, $\gamma\in[0.70,0.15]$, $m_0=0.03$~m, slack $(\frac12+r)(20s^2+3s)$, rounded boxes \\
+Tracker & height 0.02--0.35~m, range 4~m, association 0.35~m (moving 0.8~m), risk averaging 0.5 up / 0.1 down, extrusion $\leq0.4$~m, pad 0.03~m, unknown risk 0.7 \\
 \bottomrule
 \end{tabularx}
 \end{table}

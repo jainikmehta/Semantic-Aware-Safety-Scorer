@@ -42,7 +42,9 @@ parser.add_argument("--seed", type=int, default=2027)
 parser.add_argument("--steps", type=int, default=1800, help="At most this many 1/30 s steps per run (60 s).")
 parser.add_argument("--perception-every", type=int, default=3, help="Env steps per SAM 3 + student update (3 = 10 Hz).")
 parser.add_argument("--name", default=None, help="Output name (default: family[_scenario]).")
-parser.add_argument("--video-episodes", type=int, default=0, help="Record a video of the first N episodes of every mode.")
+parser.add_argument("--video-episodes", type=int, default=0, help="Record a video of the first N episodes ...")
+parser.add_argument("--video-modes", default="student,uniform", help="... of these modes.")
+parser.add_argument("--out", default=os.path.join(PROJECT_ROOT, "data", "benchmark"), help="Results folder.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
@@ -64,7 +66,7 @@ from envs.benchmark_scenarios import FAMILIES  # noqa: E402
 from envs.layout import LayoutSampler  # noqa: E402
 from perception.risk_view import risk_panel  # noqa: E402
 
-OUT = os.path.join(PROJECT_ROOT, "data", "benchmark")
+OUT = args_cli.out
 PERCEPTION_MODES = ("student", "class", "uniform")
 
 
@@ -72,7 +74,7 @@ def run_episode(env, nmpc, ccfg, bands, sam, sam_cfg, scorer, mode, layout, star
     obs = env.reset(layout)
     if start is not None:
         obs = env.set_robot_pose(start[0], start[1], start[2], extra_render_passes=2)
-    nmpc._guess = None
+    nmpc.reset()
     half_w, half_l = env.cfg["alley"]["width"] / 2.0, env.cfg["alley"]["length"] / 2.0
     rho = env.cfg["robot"]["footprint_radius"]
     tracker = ObstacleTracker(ccfg["tracker"], ccfg["risk_sources"]["unknown_risk"]) if mode in PERCEPTION_MODES else None
@@ -83,6 +85,7 @@ def run_episode(env, nmpc, ccfg, bands, sam, sam_cfg, scorer, mode, layout, star
     obstacles, rated, risk_ms = [], [], 0.0
     v_cmd = w_cmd = 0.0
     solve_ms, statuses, emergencies, slack = [], {}, 0, []
+    relaxed = 0  # solves with the risk margins relaxed (deadlock relief)
     path_len, last_xy, outcome = 0.0, None, "timeout"
     progress_marks = []
     writer = imageio.get_writer(video_path, fps=30, codec="libx264", quality=7, macro_block_size=1) if video_path else None
@@ -121,6 +124,7 @@ def run_episode(env, nmpc, ccfg, bands, sam, sam_cfg, scorer, mode, layout, star
             slack.append(nmpc.last.get("slack", 0.0))
             statuses[nmpc.last["status"]] = statuses.get(nmpc.last["status"], 0) + 1
             emergencies += int(nmpc.last.get("emergency", False))
+            relaxed += int(nmpc.last.get("relax", 1.0) < 1.0)
             for n, info in gt.items():  # what the controller believed about each object: its nearest obstacle's risk
                 if info.get("present", True) and info["parent"] is None and n != env.actor_name:
                     near = [o for o in obstacles if o.distance(*info["pose"]["position"][:2]) < 0.15]
@@ -147,7 +151,9 @@ def run_episode(env, nmpc, ccfg, bands, sam, sam_cfg, scorer, mode, layout, star
         if math.hypot(xy[0] - goal[0], xy[1] - goal[1]) < ccfg["nmpc"]["goal_tolerance"]:
             outcome = "goal"
             break
-        if step % 30 == 0:  # stuck: less than 5 cm closer to the goal in 10 s
+        if step % 30 == 0:  # stuck: less than 5 cm closer to the goal in 10 s while nothing in the scene moves
+            if env.get_actor_state() not in ("IDLE", "DONE"):
+                progress_marks = []  # the actor is moving: waiting for it is yielding, not being stuck
             progress_marks.append(math.hypot(xy[0] - goal[0], xy[1] - goal[1]))
             if len(progress_marks) > 10 and progress_marks[-11] - progress_marks[-1] < 0.05:
                 outcome = "stuck"
@@ -163,14 +169,19 @@ def run_episode(env, nmpc, ccfg, bands, sam, sam_cfg, scorer, mode, layout, star
     pushed = {n: round(float(np.linalg.norm(np.array(gt[n]["pose"]["position"][:2]) - p)), 3) for n, p in start_xy.items()
               if n in gt and np.linalg.norm(np.array(gt[n]["pose"]["position"][:2]) - p) > 0.03}
     contacts = {n: round(c["gap"], 3) for n, c in closest.items() if c["gap"] < 0.0}
+    # objects that moved although the robot never came within 2 cm of them were moved by the actor, not the robot
+    moved_by_others = {n: d for n, d in pushed.items() if closest.get(n, {}).get("gap", 1.0) >= 0.02}
+    pushed = {n: d for n, d in pushed.items() if n not in moved_by_others}
     glass = gt.get("Blue_Glass", {})
     glass_fell = bool(glass.get("present", False) and glass["pose"]["position"][2] < 0.08)
-    if outcome == "goal" and (contacts or pushed or glass_fell):
+    glass_fell_robot = glass_fell and bool(contacts or pushed)
+    if outcome == "goal" and (contacts or pushed or glass_fell_robot):
         outcome = "goal_with_contact"
     return {"outcome": outcome, "success": outcome == "goal", "time_s": round((step + 1) * env.step_dt, 2), "path_m": round(path_len, 3),
             "closest": {n: {k: (round(v, 3) if isinstance(v, float) else v) for k, v in c.items()} for n, c in closest.items()},
-            "contacts": contacts, "pushed": pushed, "glass_fell": glass_fell, "solver_ms_median": float(np.median(solve_ms)),
-            "solver_status": statuses, "emergency_stops": emergencies, "max_slack": float(np.max(slack)) if slack else 0.0,
+            "contacts": contacts, "pushed": pushed, "moved_by_others": moved_by_others, "glass_fell": glass_fell_robot,
+            "glass_fell_any": glass_fell, "solver_ms_median": float(np.median(solve_ms)),
+            "solver_status": statuses, "emergency_stops": emergencies, "relaxed_solves": relaxed, "max_slack": float(np.max(slack)) if slack else 0.0,
             "timing_s": {k: round(v, 1) for k, v in timing.items()}}
 
 
@@ -203,7 +214,7 @@ def main() -> int:
         if "student" in modes:
             from perception.risk_scorer import RiskScorer
             scorer = RiskScorer(args_cli.checkpoint)
-    env = AlleyEnv(scenario=args_cli.scenario, enable_spectator_cam=args_cli.video_episodes > 0)
+    env = AlleyEnv(scenario=args_cli.scenario, enable_spectator_cam=False)  # the videos use the top view, not the spectator
     limits = {**env.limits, "max_linear_vel": ccfg["nmpc"]["max_speed"]}
     half_w = env.cfg["alley"]["width"] / 2.0
     nmpc = CbfNmpc(ccfg["nmpc"], env.cfg["robot"]["footprint_radius"], limits, (-half_w, half_w))
@@ -227,7 +238,8 @@ def main() -> int:
                 for mode in modes:
                     if (ep, mode) in done:
                         continue
-                    video = os.path.join(OUT, "videos", f"{name}_ep{ep:03d}_{mode}.mp4") if ep - args_cli.first_episode < args_cli.video_episodes else None
+                    video = os.path.join(OUT, "videos", f"{name}_ep{ep:03d}_{mode}.mp4") \
+                        if ep - args_cli.first_episode < args_cli.video_episodes and mode in args_cli.video_modes.split(",") else None
                     if video:
                         os.makedirs(os.path.dirname(video), exist_ok=True)
                     t0 = time.time()

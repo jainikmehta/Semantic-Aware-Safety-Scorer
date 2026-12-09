@@ -21,7 +21,9 @@ track whose cells are all seen through is dropped (not for glass, which depth se
 moves by itself (SAM 3's "person" and "robot") keep only their latest points, move on with their estimated velocity while
 out of view, and are forgotten after forget_dynamic_s. Everything else is still: as the robot drives by, the visible part of
 an object changes and its centre seems to move, which made still objects look like moving ones.
-Low points that no mask covers become "unknown" obstacles with a cautious default risk, for anything SAM 3 missed.
+Low points that no mask covers become "unknown" obstacles with a cautious default risk, for anything SAM 3 missed,
+unless they lie within explain_m of an object already in the map: then they are that object, seen in a frame where SAM 3
+lost it.
 
 A track's risk is a running average of the student's scores that rises fast and falls slowly (risk_alpha_up / _down), and
 ignores views in which the object's top is cut off by the image's edge: close to a bucket, the camera (0.24 m above the
@@ -388,11 +390,28 @@ class ObstacleTracker:
             if x_limit:
                 keep &= np.abs(pts[:, 0]) < x_limit - c["wall_band"]
             pts = pts[keep]
+        if len(pts):  # points an object in the map already explains belong to it, not to a new unknown obstacle
+            pts = pts[~self._explained(pts, c.get("explain_m", 0.12))]
         self.unknown = []
         if len(pts) >= c["min_points"]:
             for cluster in self._clusters(pts, 0.06):
                 if len(cluster) >= c["unknown_min_cells"]:
                     self.unknown.append(fit_box(cluster, c["pad"]))
+
+    def _explained(self, pts: np.ndarray, reach: float) -> np.ndarray:
+        """Which points lie within reach of a tracked object's footprint (a still object's cells, a moving one's latest
+        points). Without this, an object SAM 3 loses for a few frames (a bean bag that fills the image up close) turned
+        into an unknown obstacle at the cautious default risk on top of its own track, and boxed the robot in."""
+        cells = set()
+        for tr in self.tracks:
+            fp = tr.footprint(self.cfg.get("min_hits", 2)) if not tr.dynamic else tr.latest
+            if len(fp):
+                cells.update(map(tuple, grid_keys(fp)))
+        if not cells:
+            return np.zeros(len(pts), bool)
+        r = int(math.ceil(reach / CELL))
+        grown = {(i + di, j + dj) for i, j in cells for di in range(-r, r + 1) for dj in range(-r, r + 1)}
+        return np.array([k in grown for k in map(tuple, grid_keys(pts))], bool)
 
     @staticmethod
     def _clusters(points: np.ndarray, cell: float) -> list[np.ndarray]:
