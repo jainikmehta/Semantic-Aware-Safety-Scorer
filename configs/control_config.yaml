@@ -11,13 +11,17 @@ nmpc:
   max_iter: 60
   goal_tolerance: 0.15        # m: the episode ends here
   # slack: 2000 / 50 left the robot parked in front of the gap between the vase and Bucket_1 (kinematic test)
-  weights: {position: 1.0, lateral: 0.3, accel: 0.5, alpha: 0.05, omega: 0.2, terminal: 20.0, slack: 60.0, slack_linear: 10.0}
+  weights: {position: 1.0, lateral: 0.3, accel: 0.5, alpha: 0.05, omega: 0.2, terminal: 20.0, slack: 20.0, slack_linear: 3.0}
   risk:                       # how the semantic risk r in [0, 1] shapes each obstacle's barrier
     contact_margin: 0.03      # m, hard: added to the touching distance whatever the risk (depth noise on the real robot)
     margin_low: 0.03          # m kept from a risk-0 obstacle (a sofa) ...
     margin_high: 0.35         # ... up to this at risk 1 (a person); soft, gives way only in a gap too narrow for it
     gamma_low: 0.15           # CBF decay rate at risk 1: slows the approach early
     gamma_high: 0.70          # at risk 0: may come close quickly
+
+  relax:                      # deadlock relief (control/cbf_nmpc.py _update_relax)
+    window_s: 3.0             # s without ...
+    progress_m: 0.05          # ... this much progress towards the goal, nothing moving: shrink the risk margins
 
 risk_sources:
   uniform_risk: 0.5           # baseline: every obstacle the same, no semantics

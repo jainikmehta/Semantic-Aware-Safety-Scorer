@@ -33,6 +33,9 @@ parser.add_argument("--tag", default=None, help="Name of the model in the file n
 parser.add_argument("--steps", type=int, default=1050)
 parser.add_argument("--env-config", default=None, help="Environment config, e.g. configs/env_config_ood.yaml (default: env_config.yaml).")
 parser.add_argument("--v_cmd", type=float, default=0.20)
+parser.add_argument("--prompts", default=None,
+                    help="SAM 3 prompts, comma separated, instead of configs/env_config.yaml sam3.prompts, e.g. 'objects on ground'.")
+parser.add_argument("--no-compile", action="store_true", help="Run SAM 3 without torch.compile (less GPU memory, slower).")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
@@ -89,6 +92,10 @@ def info_panel(panel: np.ndarray, state: np.ndarray, actor: str, actor_state: st
 def main() -> int:
     with open(os.path.join(PROJECT_ROOT, "configs", "env_config.yaml")) as f:
         sam_cfg = {**yaml.safe_load(f)["sam3"], "mode": "sync"}
+    if args_cli.prompts:
+        sam_cfg["prompts"] = [p.strip() for p in args_cli.prompts.split(",") if p.strip()]
+    if args_cli.no_compile:
+        sam_cfg["compile"] = False
     with open(os.path.join(PROJECT_ROOT, "configs", "risk_config.yaml")) as f:
         bands = yaml.safe_load(f)["corrections"]["bands"]
     name = args_cli.tag or os.path.basename(os.path.dirname(os.path.abspath(args_cli.checkpoint)))

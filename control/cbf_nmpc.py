@@ -140,11 +140,29 @@ class CbfNmpc:
         self.opti, self.X, self.U, self.S, self.x0, self.goal, self.obs = opti, X, U, S, x0, goal, obs
         self._guess: tuple[np.ndarray, np.ndarray] | None = None
         self.last = {}
+        self.relax = 1.0  # share of the risk-dependent margin in use (see _update_relax)
+        self._progress: list[float] = []
 
     # ------------------------------------------------------------------------------------------------- risk mapping
     def margin(self, risk: float) -> float:
         c = self.cfg["risk"]
-        return c["margin_low"] + (c["margin_high"] - c["margin_low"]) * float(np.clip(risk, 0.0, 1.0))
+        return c["margin_low"] + self.relax * (c["margin_high"] - c["margin_low"]) * float(np.clip(risk, 0.0, 1.0))
+
+    def reset(self) -> None:
+        self._guess, self.relax, self._progress = None, 1.0, []
+
+    def _update_relax(self, state, goal, obstacles) -> None:
+        """Deadlock relief: when the robot has come less than 5 cm closer to the goal in the last 3 s and nothing around it
+        moves, shrink the risk-dependent part of every margin by 10 % per solve, down to nothing (the contact distance stays
+        hard); give it back by 5 % per solve once the robot is moving on. Without it, a gap that is wide enough to pass but
+        too narrow for the risk margins (a vase on one side) held the robot in front of it for good."""
+        c = self.cfg.get("relax", {"window_s": 3.0, "progress_m": 0.05})
+        self._progress.append(math.hypot(state[0] - goal[0], state[1] - goal[1]))
+        n = int(round(c["window_s"] / 0.1))  # solves at 10 Hz
+        self._progress = self._progress[-(n + 1):]
+        moving = any(math.hypot(o.vx, o.vy) > 0.05 for o in obstacles)
+        blocked = len(self._progress) > n and self._progress[0] - self._progress[-1] < c["progress_m"] and not moving
+        self.relax = max(0.0, self.relax - 0.1) if blocked else min(1.0, self.relax + 0.05)
 
     def gamma(self, risk: float) -> float:
         c = self.cfg["risk"]
@@ -154,6 +172,7 @@ class CbfNmpc:
     def solve(self, state: np.ndarray, goal: tuple[float, float], obstacles: list[Obstacle]) -> tuple[float, float]:
         """state [x, y, theta, v, w]; returns the velocity command (v, w) for the next step."""
         start = time.perf_counter()
+        self._update_relax(state, goal, obstacles)
         x, y = float(state[0]), float(state[1])
         near = sorted(obstacles, key=lambda o: o.distance(x, y))[:self.M]
         params = np.zeros((12, self.M))
@@ -193,7 +212,8 @@ class CbfNmpc:
             v, w = float(Xs[3, 1]), float(Xs[4, 1])  # the planned velocities one step ahead
         v, filtered = self.emergency_filter(np.asarray(state, float), v, w, near)
         self.last = {"status": status, "ms": (time.perf_counter() - start) * 1e3, "plan": Xs[:2].T.copy(),
-                     "slack": float(np.max(Ss)) if np.size(Ss) else 0.0, "obstacles": near, "emergency": filtered}
+                     "slack": float(np.max(Ss)) if np.size(Ss) else 0.0, "obstacles": near, "emergency": filtered,
+                     "relax": self.relax}
         return v, w
 
     def emergency_filter(self, state: np.ndarray, v: float, w: float, obstacles: list[Obstacle], horizon: float = 0.5) -> tuple[float, bool]:

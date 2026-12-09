@@ -32,7 +32,7 @@ import sys
 import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(PROJECT_ROOT, "data", "benchmark")
+OUT = os.path.join(PROJECT_ROOT, "data", os.environ.get("BENCHMARK_DIR", "benchmark"))  # BENCHMARK_DIR=benchmark2 for the second
 REF_GAP = 0.30
 MODES = ("student", "class", "uniform", "oracle")
 
